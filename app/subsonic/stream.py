@@ -5,6 +5,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Dict, Optional
 
 import aiofiles
 import httpx
@@ -17,6 +18,116 @@ from .common import mime_for, parse_range
 log = logging.getLogger("tgstream.subsonic")
 
 CHUNK = 256 * 1024
+SHARED_LOOKAHEAD = 2 * 1024 * 1024  # до 2 МБ вперёд — читаем из общей загрузки .part
+
+
+class _ActiveDownload:
+    def __init__(self, track_id: str, part: Path, final: Path, size: int, downloaded: int):
+        self.track_id = track_id
+        self.part = part
+        self.final = final
+        self.size = size
+        self.downloaded = downloaded
+        self.done = False
+        self.error: Optional[Exception] = None
+        self.cond = asyncio.Condition()
+        self.task: Optional[asyncio.Task] = None
+
+
+_active_downloads: Dict[str, _ActiveDownload] = {}
+
+
+async def _run_shared_download(dl: _ActiveDownload, track: dict, msg) -> None:
+    lock = runtime.cache.write_lock(dl.track_id)
+    await lock.acquire()
+    try:
+        mode = "ab" if dl.downloaded > 0 else "wb"
+        async with aiofiles.open(dl.part, mode) as f:
+            async for chunk in iter_file_chunks(runtime.tg.client, msg, dl.downloaded):
+                left = dl.size - dl.downloaded
+                if left <= 0:
+                    break
+                if len(chunk) > left:
+                    chunk = chunk[:left]
+                await f.write(chunk)
+                await f.flush()
+                dl.downloaded += len(chunk)
+                async with dl.cond:
+                    dl.cond.notify_all()
+                if dl.downloaded >= dl.size:
+                    break
+
+        if dl.downloaded >= dl.size:
+            final = runtime.cache.finalize(dl.track_id)
+            await runtime.lib.update_cached(dl.track_id, str(final), dl.size)
+            asyncio.create_task(runtime.cache.evict(runtime.lib))
+    except Exception as e:
+        dl.error = e
+        log.exception("Фоновая загрузка %s оборвалась", dl.track_id)
+    finally:
+        dl.done = True
+        async with dl.cond:
+            dl.cond.notify_all()
+        _active_downloads.pop(dl.track_id, None)
+        runtime.cache.release_lock(dl.track_id)
+
+
+def _get_or_start_download(track: dict, msg, size: int) -> _ActiveDownload:
+    tid = track["id"]
+    dl = _active_downloads.get(tid)
+    if dl is not None and not dl.done:
+        return dl
+
+    part = runtime.cache.part_path(tid)
+    part_len = 0
+    if part.exists():
+        part_len = part.stat().st_size
+        if part_len >= size:
+            part.unlink(missing_ok=True)
+            part_len = 0
+
+    dl = _ActiveDownload(tid, part, runtime.cache.track_path(tid), size, part_len)
+    _active_downloads[tid] = dl
+    dl.task = asyncio.create_task(_run_shared_download(dl, track, msg))
+    return dl
+
+
+async def _stream_from_shared(dl: _ActiveDownload, start: int, end: int):
+    pos = start
+    remaining = end - start + 1
+    f = None
+    try:
+        while remaining > 0:
+            async with dl.cond:
+                while dl.downloaded <= pos and not dl.done:
+                    await dl.cond.wait()
+            if f is None:
+                path = dl.final if (dl.done and dl.final.exists()) else dl.part
+                if not path.exists():
+                    if dl.error:
+                        raise dl.error
+                    break
+                f = await aiofiles.open(path, "rb")
+                await f.seek(pos)
+
+            avail = dl.downloaded - pos
+            if avail <= 0:
+                if dl.error:
+                    raise dl.error
+                break
+
+            buf = await f.read(min(CHUNK, remaining, avail))
+            if not buf:
+                if dl.done:
+                    break
+                await asyncio.sleep(0.02)
+                continue
+            yield buf
+            pos += len(buf)
+            remaining -= len(buf)
+    finally:
+        if f is not None:
+            await f.close()
 
 
 async def handle_stream(qp, request, download: bool = False):
@@ -32,7 +143,6 @@ async def handle_stream(qp, request, download: bool = False):
     if rng is None:
         return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
     start, end, is_range = rng
-    # Обновляем last_access только при начале проигрывания (start == 0), а не на каждый Range-чанк
     if start == 0:
         await runtime.lib.touch(track["id"])
 
@@ -41,88 +151,51 @@ async def handle_stream(qp, request, download: bool = False):
     if is_range:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
 
-    # 1) полный кэш — отдаём с диска (Telegram для этого не нужен)
     cached = Path(track["cached_path"]) if track["cached_path"] else None
     if cached and int(track["cached_size"] or 0) == size and cached.exists():
         return await _disk_response(cached, start, end, is_range, content_type, headers)
 
-    # 2) кэша нет — нужен живой Telegram
+    # Если трек уже докачивается в фоне и нужный Range рядом — читаем из общей загрузки
+    dl = _active_downloads.get(track["id"])
+    if dl is not None and not dl.done and start <= dl.downloaded + SHARED_LOOKAHEAD:
+        return StreamingResponse(
+            _stream_from_shared(dl, start, end),
+            status_code=206 if is_range else 200,
+            media_type=content_type,
+            headers=headers,
+        )
+
     if not runtime.tg or not runtime.tg.ready:
         return PlainTextResponse("Telegram session not ready (run: python -m app.login)", status_code=503)
 
-    # 3) частичный кэш .part продолжаем только при стриме с нулевого смещения
-    part = runtime.cache.part_path(track["id"])
-    part_len = 0
-    if start == 0 and part.exists():
-        part_len = part.stat().st_size
-        if part_len >= size:  # битый остаток — начнём заново
-            part.unlink(missing_ok=True)
-            part_len = 0
-
-    lock = runtime.cache.write_lock(track["id"])
-    can_cache = start == 0 and not lock.locked()
-    if can_cache:
-        await lock.acquire()
-
     msg = await runtime.tg.get_message(int(track["chat_id"]), int(track["msg_id"]))
     if msg is None:
-        if can_cache:
-            runtime.cache.release_lock(track["id"])
         return PlainTextResponse("Could not fetch message from Telegram", status_code=502)
 
-    async def gen():
-        try:
-            pos = start
-            remaining = end - start + 1
+    # При старте с начала (или близко к уже скачанному .part) запускаем одну общую загрузку
+    part = runtime.cache.part_path(track["id"])
+    part_len = part.stat().st_size if part.exists() else 0
+    if start <= part_len + SHARED_LOOKAHEAD:
+        dl = _get_or_start_download(track, msg, size)
+        return StreamingResponse(
+            _stream_from_shared(dl, start, end),
+            status_code=206 if is_range else 200,
+            media_type=content_type,
+            headers=headers,
+        )
 
-            # префикс из уже скачанной части
-            if part_len > 0:
-                take = min(part_len, remaining)
-                async with aiofiles.open(part, "rb") as f:
-                    off = 0
-                    while off < take:
-                        buf = await f.read(min(CHUNK, take - off))
-                        if not buf:
-                            break
-                        yield buf
-                        off += len(buf)
-                    pos = off
-                    remaining -= off
+    # Далёкая перемотка на некэшированном треке — стримим напрямую с нужного смещения
+    async def direct_gen():
+        remaining = end - start + 1
+        async for chunk in iter_file_chunks(runtime.tg.client, msg, start):
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            yield chunk
+            remaining -= len(chunk)
+            if remaining <= 0:
+                break
 
-            write_file = None
-            if can_cache and remaining > 0:
-                write_file = await aiofiles.open(part, "ab" if part_len else "wb")
-
-            try:
-                if remaining > 0:
-                    async for chunk in iter_file_chunks(runtime.tg.client, msg, pos):
-                        if len(chunk) > remaining:
-                            chunk = chunk[:remaining]
-                        if write_file:
-                            await write_file.write(chunk)
-                        yield chunk
-                        remaining -= len(chunk)
-                        if remaining <= 0:
-                            break
-            finally:
-                if write_file:
-                    await write_file.close()
-
-            # дочитали до конца файла — регистрируем готовый кэш
-            if can_cache and remaining <= 0 and end == size - 1:
-                final = runtime.cache.finalize(track["id"])
-                await runtime.lib.update_cached(track["id"], str(final), size)
-                asyncio.create_task(runtime.cache.evict(runtime.lib))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("Стрим %s оборвался", track["id"])
-            raise
-        finally:
-            if can_cache:
-                runtime.cache.release_lock(track["id"])
-
-    return StreamingResponse(gen(), status_code=206 if is_range else 200,
+    return StreamingResponse(direct_gen(), status_code=206 if is_range else 200,
                              media_type=content_type, headers=headers)
 
 
