@@ -54,7 +54,9 @@ CREATE TABLE IF NOT EXISTS tracks(
   deezer_album_id INTEGER NOT NULL DEFAULT 0,
   enrich_status   TEXT NOT NULL DEFAULT 'pending',
   enriched_at     INTEGER NOT NULL DEFAULT 0,
-  search_text     TEXT NOT NULL DEFAULT ''
+  search_text     TEXT NOT NULL DEFAULT '',
+  rg_track_gain   REAL,
+  rg_track_peak   REAL
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist_id);
 CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album_id);
@@ -99,7 +101,8 @@ CREATE TABLE IF NOT EXISTS play_queue(
 _TRACK_COLS = """t.id, t.chat_id, t.msg_id, t.title, t.artist, t.album_artist, t.artist_id,
 t.album, t.album_id, t.duration, t.size, t.mime, t.ext, t.has_thumb, t.posted_at,
 t.cached_path, t.cached_size, t.last_access, t.track_number, t.disc_number,
-t.year, t.genre, t.cover_url, t.enrich_status, c.title AS channel_title,
+t.year, t.genre, t.cover_url, t.enrich_status, t.rg_track_gain, t.rg_track_peak,
+c.title AS channel_title,
 COALESCE(pl.play_count, 0) AS play_count,
 COALESCE(pl.last_played, 0) AS last_played,
 st.starred_at AS starred_at"""
@@ -192,6 +195,8 @@ class Library:
             ("enrich_status", "TEXT NOT NULL DEFAULT 'pending'"),
             ("enriched_at", "INTEGER NOT NULL DEFAULT 0"),
             ("search_text", "TEXT NOT NULL DEFAULT ''"),
+            ("rg_track_gain", "REAL"),
+            ("rg_track_peak", "REAL"),
         ]
         for name, col_def in columns_to_add:
             if name not in existing:
@@ -1021,3 +1026,22 @@ class Library:
             (chat_id, msg_id),
         )
         await self._db.commit()
+
+    # ── ReplayGain ────────────────────────────────────────────────────────
+
+    async def update_replaygain(self, track_id: str, gain: float, peak: float) -> None:
+        await self._db.execute(
+            "UPDATE tracks SET rg_track_gain = ?, rg_track_peak = ? WHERE id = ?",
+            (round(float(gain), 2), round(float(peak), 6), track_id),
+        )
+        await self._db.commit()
+
+    async def cached_missing_replaygain(self, limit: int = 50) -> List[Dict[str, Any]]:
+        return await self._fetchall(
+            """SELECT id, cached_path FROM tracks
+               WHERE cached_path IS NOT NULL AND cached_path != ''
+                 AND rg_track_gain IS NULL
+               ORDER BY last_access DESC
+               LIMIT ?""",
+            (limit,),
+        )

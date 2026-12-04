@@ -37,6 +37,19 @@ class _ActiveDownload:
 _active_downloads: Dict[str, _ActiveDownload] = {}
 
 
+async def _compute_and_save_rg(track_id: str, path: Path) -> None:
+    try:
+        from ..metadata.replaygain import analyze_replaygain
+
+        res = await analyze_replaygain(path)
+        if res is not None and runtime.lib is not None:
+            gain, peak = res
+            await runtime.lib.update_replaygain(track_id, gain, peak)
+            log.info("ReplayGain %s: gain=%+.2f dB, peak=%.4f", track_id, gain, peak)
+    except Exception:
+        log.exception("Ошибка расчёта ReplayGain для %s", track_id)
+
+
 async def _run_shared_download(dl: _ActiveDownload, track: dict, msg) -> None:
     lock = runtime.cache.write_lock(dl.track_id)
     await lock.acquire()
@@ -60,6 +73,8 @@ async def _run_shared_download(dl: _ActiveDownload, track: dict, msg) -> None:
         if dl.downloaded >= dl.size:
             final = runtime.cache.finalize(dl.track_id)
             await runtime.lib.update_cached(dl.track_id, str(final), dl.size)
+            if track.get("rg_track_gain") is None:
+                asyncio.create_task(_compute_and_save_rg(dl.track_id, final))
             asyncio.create_task(runtime.cache.evict(runtime.lib))
     except Exception as e:
         dl.error = e

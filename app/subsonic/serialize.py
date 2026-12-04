@@ -54,6 +54,11 @@ def song_dict(r: Dict) -> Dict:
         d["played"] = iso_ts(last_played)
     if starred_at > 0:
         d["starred"] = iso_ts(starred_at)
+    if r.get("rg_track_gain") is not None:
+        rg = {"trackGain": round(float(r["rg_track_gain"]), 2)}
+        if r.get("rg_track_peak") is not None:
+            rg["trackPeak"] = round(float(r["rg_track_peak"]), 6)
+        d["replayGain"] = rg
     return d
 
 

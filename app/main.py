@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 from fastapi import FastAPI
@@ -89,6 +90,24 @@ async def _enrich_artists(pending):
     log.info("Обогащение исполнителей завершено")
 
 
+async def _compute_replaygain(pending_rg):
+    from .metadata.replaygain import analyze_replaygain
+
+    log.info("Фоновый расчёт ReplayGain для кэша: %d треков", len(pending_rg))
+    done = 0
+    for tr in pending_rg:
+        p = Path(tr["cached_path"])
+        if not p.exists():
+            continue
+        res = await analyze_replaygain(p)
+        if res is not None:
+            gain, peak = res
+            await runtime.lib.update_replaygain(tr["id"], gain, peak)
+            done += 1
+        await asyncio.sleep(0.2)
+    log.info("Фоновый расчёт ReplayGain завершён: %d/%d", done, len(pending_rg))
+
+
 async def _enrichment_worker():
     while True:
         try:
@@ -98,7 +117,11 @@ async def _enrichment_worker():
 
             pending = await runtime.lib.pending_enrichment_tracks(limit=100)
             pending_artists = await runtime.lib.pending_artist_enrichment(limit=100)
-            if not pending and not pending_artists:
+            pending_rg = [
+                r for r in await runtime.lib.cached_missing_replaygain(limit=50)
+                if r.get("cached_path") and Path(r["cached_path"]).exists()
+            ]
+            if not pending and not pending_artists and not pending_rg:
                 if runtime.enrich_event is not None:
                     runtime.enrich_event.clear()
                     try:
@@ -113,6 +136,8 @@ async def _enrichment_worker():
                 await _enrich_tracks(pending)
             if pending_artists:
                 await _enrich_artists(pending_artists)
+            if pending_rg:
+                await _compute_replaygain(pending_rg)
         except asyncio.CancelledError:
             break
         except Exception:
