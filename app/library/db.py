@@ -1045,3 +1045,25 @@ class Library:
                LIMIT ?""",
             (limit,),
         )
+
+    async def missing_replaygain(self, limit: int = 50, exclude_ids: Sequence[str] = ()) -> List[Dict[str, Any]]:
+        if exclude_ids:
+            ph = ",".join(["?"] * len(exclude_ids))
+            return await self._fetchall(
+                f"""SELECT id, chat_id, msg_id, cached_path FROM tracks
+                    WHERE rg_track_gain IS NULL AND id NOT IN ({ph})
+                    ORDER BY posted_at DESC
+                    LIMIT ?""",
+                (*exclude_ids, limit),
+            )
+        return await self._fetchall(
+            """SELECT id, chat_id, msg_id, cached_path FROM tracks
+               WHERE rg_track_gain IS NULL
+               ORDER BY posted_at DESC
+               LIMIT ?""",
+            (limit,),
+        )
+
+    async def count_missing_replaygain(self) -> int:
+        row = await self._fetchone("SELECT COUNT(*) AS c FROM tracks WHERE rg_track_gain IS NULL")
+        return int(row["c"]) if row else 0

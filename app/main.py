@@ -158,6 +158,88 @@ async def _cache_janitor():
             log.exception("Ошибка в фоновой очистке кэша")
 
 
+async def _rg_backfill_worker():
+    """Одноразовый фоновый прогон ReplayGain по всей библиотеке (управляется файлом data/run_rg_backfill)."""
+    import tempfile
+    from .metadata.replaygain import analyze_replaygain
+    from .subsonic.stream import _active_downloads
+
+    marker = PROJECT_ROOT / "data" / "run_rg_backfill"
+    tmp_file = Path(tempfile.gettempdir()) / "tgstream_rg_backfill.bin"
+    failed_ids: set[str] = set()
+    processed = 0
+
+    while True:
+        try:
+            if not marker.exists() or runtime.lib is None or runtime.tg is None or not runtime.tg.ready or runtime.scanning:
+                await asyncio.sleep(10)
+                continue
+
+            batch = await runtime.lib.missing_replaygain(limit=25, exclude_ids=tuple(failed_ids))
+            if not batch:
+                left = await runtime.lib.count_missing_replaygain()
+                log.info("Фоновый бэкфилл ReplayGain завершён: обработано %d, пропущено %d", processed, left)
+                marker.unlink(missing_ok=True)
+                failed_ids.clear()
+                processed = 0
+                await asyncio.sleep(60)
+                continue
+
+            for tr in batch:
+                if not marker.exists():
+                    break
+                # Уступаем канал и CPU активному стриму пользователя
+                while _active_downloads:
+                    await asyncio.sleep(2.0)
+
+                tid = tr["id"]
+                cached = Path(tr["cached_path"]) if tr.get("cached_path") else None
+                try:
+                    if cached and cached.exists():
+                        res = await analyze_replaygain(cached)
+                    else:
+                        msg = await runtime.tg.get_message(int(tr["chat_id"]), int(tr["msg_id"]))
+                        if msg is None:
+                            failed_ids.add(tid)
+                            continue
+                        tmp_file.unlink(missing_ok=True)
+                        downloaded = await runtime.tg.client.download_media(msg, file=str(tmp_file))
+                        if not downloaded or not tmp_file.exists():
+                            failed_ids.add(tid)
+                            continue
+                        try:
+                            res = await analyze_replaygain(tmp_file)
+                        finally:
+                            tmp_file.unlink(missing_ok=True)
+
+                    if res is not None:
+                        gain, peak = res
+                        await runtime.lib.update_replaygain(tid, gain, peak)
+                        processed += 1
+                    else:
+                        failed_ids.add(tid)
+                except asyncio.CancelledError:
+                    tmp_file.unlink(missing_ok=True)
+                    raise
+                except Exception as e:
+                    tmp_file.unlink(missing_ok=True)
+                    log.warning("ReplayGain backfill ошибка на %s: %s", tid, e)
+                    failed_ids.add(tid)
+                    await asyncio.sleep(3.0)
+                    continue
+
+                if processed > 0 and processed % 25 == 0:
+                    left = await runtime.lib.count_missing_replaygain()
+                    log.info("ReplayGain backfill: обработано %d, осталось %d", processed, left)
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            tmp_file.unlink(missing_ok=True)
+            break
+        except Exception:
+            log.exception("Ошибка в _rg_backfill_worker")
+            await asyncio.sleep(15)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from .cache.lru import TrackCache
@@ -175,11 +257,12 @@ async def lifespan(app: FastAPI):
     runtime.bg_task = asyncio.create_task(_background_start())
     runtime.cache_task = asyncio.create_task(_cache_janitor())
     runtime.enrich_task = asyncio.create_task(_enrichment_worker())
+    rg_backfill_task = asyncio.create_task(_rg_backfill_worker())
     log.info("tg-stream запущен: http://%s:%d (Subsonic API: /rest/)",
              cfg.server.host, cfg.server.port)
     yield
 
-    for task in (runtime.bg_task, runtime.scan_task, runtime.cache_task, runtime.enrich_task):
+    for task in (runtime.bg_task, runtime.scan_task, runtime.cache_task, runtime.enrich_task, rg_backfill_task):
         if task:
             task.cancel()
     if runtime.http:
