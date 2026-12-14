@@ -13,7 +13,7 @@ from ..metadata.enricher import _normalize, lookup_artist_extra
 from ..runtime import runtime
 from .common import authenticate, envelope_error, envelope_ok, iso_ts
 from .serialize import album_dict, artist_dict, index_buckets, song_dict
-from .stream import handle_cover_art, handle_stream
+from .stream import handle_cover_art, handle_stream, schedule_prefetch_next
 
 log = logging.getLogger("tgstream.subsonic")
 
@@ -447,6 +447,7 @@ async def h_scrobble(qp, request):
         }
         await runtime.lib.sync_play_queue_from_track(username, tid, player)
         await runtime.lib.touch(tid)
+        asyncio.create_task(schedule_prefetch_next(tid, username))
     return {}
 
 

@@ -3,22 +3,25 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import aiofiles
 import httpx
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 
 from ..runtime import runtime
-from ..telegram.media import iter_file_chunks
+from ..telegram.media import fetch_range_bytes, iter_file_chunks, iter_file_chunks_fast
 from .common import mime_for, parse_range
 
 log = logging.getLogger("tgstream.subsonic")
 
 CHUNK = 256 * 1024
 SHARED_LOOKAHEAD = 2 * 1024 * 1024  # до 2 МБ вперёд — читаем из общей загрузки .part
+TAIL_CACHE_SIZE = 256 * 1024        # последние 256 КБ файла в RAM для мгновенных ID3v1/APEv2/FLAC-запросов
+TAIL_CACHE_MAX_ITEMS = 16
 
 
 class _ActiveDownload:
@@ -35,6 +38,64 @@ class _ActiveDownload:
 
 
 _active_downloads: Dict[str, _ActiveDownload] = {}
+_tail_cache: OrderedDict[str, Tuple[int, bytes]] = OrderedDict()
+_tail_locks: Dict[str, asyncio.Lock] = {}
+
+
+async def _ensure_tail(track: dict, size: int) -> Optional[Tuple[int, bytes]]:
+    """Вернуть (tail_start, tail_bytes) для последних 256 КБ трека (из RAM или один раз из Telegram)."""
+    tid = track["id"]
+    cached = _tail_cache.get(tid)
+    if cached is not None:
+        _tail_cache.move_to_end(tid)
+        return cached
+    if not runtime.tg or not runtime.tg.ready:
+        return None
+    lock = _tail_locks.setdefault(tid, asyncio.Lock())
+    async with lock:
+        cached = _tail_cache.get(tid)
+        if cached is not None:
+            _tail_cache.move_to_end(tid)
+            return cached
+        tail_start = max(0, size - TAIL_CACHE_SIZE)
+        tail_len = size - tail_start
+        try:
+            data = await fetch_range_bytes(runtime.tg, track, tail_start, tail_len)
+        except Exception as e:
+            log.warning("Не удалось подгрузить хвост %s: %s", tid, e)
+            return None
+        if not data:
+            return None
+        entry = (tail_start, data)
+        _tail_cache[tid] = entry
+        while len(_tail_cache) > TAIL_CACHE_MAX_ITEMS:
+            _tail_cache.popitem(last=False)
+        return entry
+    return None
+
+
+async def schedule_prefetch_next(track_id: str, username: str = "admin") -> None:
+    """Тихо предзагрузить следующий трек (из очереди или альбома) в кэш на диск."""
+    try:
+        if runtime.lib is None or runtime.tg is None or not runtime.tg.ready:
+            return
+        if _active_downloads:
+            return
+        nxt = await runtime.lib.next_track_for_prefetch(track_id, username)
+        if not nxt or nxt["id"] == track_id:
+            return
+        size = int(nxt.get("size") or 0)
+        if size <= 0:
+            return
+        cached = Path(nxt["cached_path"]) if nxt.get("cached_path") else None
+        if cached and int(nxt.get("cached_size") or 0) == size and cached.exists():
+            return
+        if nxt["id"] in _active_downloads:
+            return
+        log.info("Prefetch следующего трека: %s (%s - %s)", nxt["id"], nxt.get("artist"), nxt.get("title"))
+        _get_or_start_download(nxt, size, workers=2, preload_tail=False, trigger_prefetch=False)
+    except Exception:
+        log.debug("Prefetch после %s пропущен", track_id, exc_info=True)
 
 
 async def _compute_and_save_rg(track_id: str, path: Path) -> None:
@@ -50,32 +111,66 @@ async def _compute_and_save_rg(track_id: str, path: Path) -> None:
         log.exception("Ошибка расчёта ReplayGain для %s", track_id)
 
 
-async def _run_shared_download(dl: _ActiveDownload, track: dict, msg) -> None:
+async def _run_shared_download(
+    dl: _ActiveDownload,
+    track: dict,
+    workers: int = 3,
+    trigger_prefetch: bool = True,
+) -> None:
     lock = runtime.cache.write_lock(dl.track_id)
     await lock.acquire()
     try:
         mode = "ab" if dl.downloaded > 0 else "wb"
         async with aiofiles.open(dl.part, mode) as f:
-            async for chunk in iter_file_chunks(runtime.tg.client, msg, dl.downloaded):
-                left = dl.size - dl.downloaded
-                if left <= 0:
-                    break
-                if len(chunk) > left:
-                    chunk = chunk[:left]
-                await f.write(chunk)
-                await f.flush()
-                dl.downloaded += len(chunk)
-                async with dl.cond:
-                    dl.cond.notify_all()
-                if dl.downloaded >= dl.size:
-                    break
+            got_any = False
+            try:
+                async for chunk in iter_file_chunks_fast(
+                    runtime.tg, track, dl.downloaded, dl.size, workers=workers
+                ):
+                    got_any = True
+                    left = dl.size - dl.downloaded
+                    if left <= 0:
+                        break
+                    if len(chunk) > left:
+                        chunk = chunk[:left]
+                    await f.write(chunk)
+                    await f.flush()
+                    dl.downloaded += len(chunk)
+                    async with dl.cond:
+                        dl.cond.notify_all()
+                    if dl.downloaded >= dl.size:
+                        break
+            except Exception as fast_err:
+                if got_any:
+                    raise
+                log.warning("Fast-загрузка %s не сработала (%s), фолбэк на iter_download", dl.track_id, fast_err)
+                msg = await runtime.tg.get_message(int(track["chat_id"]), int(track["msg_id"]))
+                if msg is None:
+                    raise fast_err
+                async for chunk in iter_file_chunks(runtime.tg.client, msg, dl.downloaded):
+                    left = dl.size - dl.downloaded
+                    if left <= 0:
+                        break
+                    if len(chunk) > left:
+                        chunk = chunk[:left]
+                    await f.write(chunk)
+                    await f.flush()
+                    dl.downloaded += len(chunk)
+                    async with dl.cond:
+                        dl.cond.notify_all()
+                    if dl.downloaded >= dl.size:
+                        break
 
         if dl.downloaded >= dl.size:
             final = runtime.cache.finalize(dl.track_id)
             await runtime.lib.update_cached(dl.track_id, str(final), dl.size)
+            _tail_cache.pop(dl.track_id, None)
+            _tail_locks.pop(dl.track_id, None)
             if track.get("rg_track_gain") is None:
                 asyncio.create_task(_compute_and_save_rg(dl.track_id, final))
             asyncio.create_task(runtime.cache.evict(runtime.lib))
+            if trigger_prefetch:
+                asyncio.create_task(schedule_prefetch_next(dl.track_id))
     except Exception as e:
         dl.error = e
         log.exception("Фоновая загрузка %s оборвалась", dl.track_id)
@@ -87,7 +182,13 @@ async def _run_shared_download(dl: _ActiveDownload, track: dict, msg) -> None:
         runtime.cache.release_lock(dl.track_id)
 
 
-def _get_or_start_download(track: dict, msg, size: int) -> _ActiveDownload:
+def _get_or_start_download(
+    track: dict,
+    size: int,
+    workers: int = 3,
+    preload_tail: bool = True,
+    trigger_prefetch: bool = True,
+) -> _ActiveDownload:
     tid = track["id"]
     dl = _active_downloads.get(tid)
     if dl is not None and not dl.done:
@@ -103,7 +204,11 @@ def _get_or_start_download(track: dict, msg, size: int) -> _ActiveDownload:
 
     dl = _ActiveDownload(tid, part, runtime.cache.track_path(tid), size, part_len)
     _active_downloads[tid] = dl
-    dl.task = asyncio.create_task(_run_shared_download(dl, track, msg))
+    if preload_tail and part_len == 0 and size > 512 * 1024 and tid not in _tail_cache:
+        asyncio.create_task(_ensure_tail(track, size))
+    dl.task = asyncio.create_task(
+        _run_shared_download(dl, track, workers=workers, trigger_prefetch=trigger_prefetch)
+    )
     return dl
 
 
@@ -170,6 +275,21 @@ async def handle_stream(qp, request, download: bool = False):
     if cached and int(track["cached_size"] or 0) == size and cached.exists():
         return await _disk_response(cached, start, end, is_range, content_type, headers)
 
+    # Хвостовой Range-запрос (ID3v1 / APEv2 / FLAC) — отдаём из RAM-кэша хвоста за 0 мс
+    if is_range and start >= max(0, size - TAIL_CACHE_SIZE):
+        tail = await _ensure_tail(track, size)
+        if tail is not None:
+            tail_start, tail_bytes = tail
+            rel_start = start - tail_start
+            rel_end = end - tail_start + 1
+            if 0 <= rel_start and rel_end <= len(tail_bytes):
+                return Response(
+                    content=tail_bytes[rel_start:rel_end],
+                    status_code=206,
+                    media_type=content_type,
+                    headers=headers,
+                )
+
     # Если трек уже докачивается в фоне и нужный Range рядом — читаем из общей загрузки
     dl = _active_downloads.get(track["id"])
     if dl is not None and not dl.done and start <= dl.downloaded + SHARED_LOOKAHEAD:
@@ -183,15 +303,11 @@ async def handle_stream(qp, request, download: bool = False):
     if not runtime.tg or not runtime.tg.ready:
         return PlainTextResponse("Telegram session not ready (run: python -m app.login)", status_code=503)
 
-    msg = await runtime.tg.get_message(int(track["chat_id"]), int(track["msg_id"]))
-    if msg is None:
-        return PlainTextResponse("Could not fetch message from Telegram", status_code=502)
-
-    # При старте с начала (или близко к уже скачанному .part) запускаем одну общую загрузку
+    # При старте с начала (или близко к уже скачанному .part) запускаем одну общую параллельную загрузку
     part = runtime.cache.part_path(track["id"])
     part_len = part.stat().st_size if part.exists() else 0
     if start <= part_len + SHARED_LOOKAHEAD:
-        dl = _get_or_start_download(track, msg, size)
+        dl = _get_or_start_download(track, size)
         return StreamingResponse(
             _stream_from_shared(dl, start, end),
             status_code=206 if is_range else 200,
@@ -199,10 +315,10 @@ async def handle_stream(qp, request, download: bool = False):
             headers=headers,
         )
 
-    # Далёкая перемотка на некэшированном треке — стримим напрямую с нужного смещения
+    # Далёкая перемотка в середину некэшированного трека — стримим напрямую параллельными чанками
     async def direct_gen():
         remaining = end - start + 1
-        async for chunk in iter_file_chunks(runtime.tg.client, msg, start):
+        async for chunk in iter_file_chunks_fast(runtime.tg, track, start, end + 1, workers=2):
             if len(chunk) > remaining:
                 chunk = chunk[:remaining]
             yield chunk

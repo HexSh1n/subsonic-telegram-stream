@@ -56,7 +56,11 @@ CREATE TABLE IF NOT EXISTS tracks(
   enriched_at     INTEGER NOT NULL DEFAULT 0,
   search_text     TEXT NOT NULL DEFAULT '',
   rg_track_gain   REAL,
-  rg_track_peak   REAL
+  rg_track_peak   REAL,
+  tg_doc_id       INTEGER,
+  tg_access_hash  INTEGER,
+  tg_file_ref     BLOB,
+  tg_dc_id        INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist_id);
 CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album_id);
@@ -102,6 +106,7 @@ _TRACK_COLS = """t.id, t.chat_id, t.msg_id, t.title, t.artist, t.album_artist, t
 t.album, t.album_id, t.duration, t.size, t.mime, t.ext, t.has_thumb, t.posted_at,
 t.cached_path, t.cached_size, t.last_access, t.track_number, t.disc_number,
 t.year, t.genre, t.cover_url, t.enrich_status, t.rg_track_gain, t.rg_track_peak,
+t.tg_doc_id, t.tg_access_hash, t.tg_file_ref, t.tg_dc_id,
 c.title AS channel_title,
 COALESCE(pl.play_count, 0) AS play_count,
 COALESCE(pl.last_played, 0) AS last_played,
@@ -197,6 +202,10 @@ class Library:
             ("search_text", "TEXT NOT NULL DEFAULT ''"),
             ("rg_track_gain", "REAL"),
             ("rg_track_peak", "REAL"),
+            ("tg_doc_id", "INTEGER"),
+            ("tg_access_hash", "INTEGER"),
+            ("tg_file_ref", "BLOB"),
+            ("tg_dc_id", "INTEGER"),
         ]
         for name, col_def in columns_to_add:
             if name not in existing:
@@ -1067,3 +1076,55 @@ class Library:
     async def count_missing_replaygain(self) -> int:
         row = await self._fetchone("SELECT COUNT(*) AS c FROM tracks WHERE rg_track_gain IS NULL")
         return int(row["c"]) if row else 0
+
+    # ── Кэш Telegram InputDocument и prefetch следующего трека ────────────
+
+    async def save_tg_location(
+        self, track_id: str, doc_id: int, access_hash: int, file_ref: bytes, dc_id: int
+    ) -> None:
+        await self._db.execute(
+            """UPDATE tracks
+               SET tg_doc_id = ?, tg_access_hash = ?, tg_file_ref = ?, tg_dc_id = ?
+               WHERE id = ?""",
+            (int(doc_id), int(access_hash), bytes(file_ref), int(dc_id), track_id),
+        )
+        await self._db.commit()
+
+    async def next_track_for_prefetch(self, track_id: str, username: str = "admin") -> Optional[Dict[str, Any]]:
+        pq = await self._fetchone("SELECT track_ids FROM play_queue WHERE username = ?", (username,))
+        if pq:
+            ids = _parse_json_list(pq.get("track_ids"))
+            try:
+                idx = ids.index(track_id)
+                if idx + 1 < len(ids):
+                    nxt = await self.track_by_id(ids[idx + 1])
+                    if nxt:
+                        return nxt
+            except ValueError:
+                pass
+
+        cur = await self._fetchone(
+            "SELECT album_id, disc_number, track_number, msg_id FROM tracks WHERE id = ?",
+            (track_id,),
+        )
+        if not cur or not cur.get("album_id"):
+            return None
+        return await self._fetchone(
+            _track_select(
+                """t.album_id = ? AND (
+                    t.disc_number > ?
+                    OR (t.disc_number = ? AND t.track_number > ?)
+                    OR (t.disc_number = ? AND t.track_number = ? AND t.msg_id > ?)
+                )"""
+            )
+            + " ORDER BY t.disc_number, t.track_number, t.msg_id LIMIT 1",
+            (
+                cur["album_id"],
+                cur["disc_number"],
+                cur["disc_number"],
+                cur["track_number"],
+                cur["disc_number"],
+                cur["track_number"],
+                cur["msg_id"],
+            ),
+        )
