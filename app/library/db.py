@@ -100,6 +100,20 @@ CREATE TABLE IF NOT EXISTS play_queue(
   changed_by TEXT NOT NULL DEFAULT '',
   changed_at INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS play_events(
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  track_id     TEXT NOT NULL,
+  username     TEXT NOT NULL DEFAULT 'admin',
+  client       TEXT NOT NULL DEFAULT '',
+  event_type   TEXT NOT NULL,   -- 'start' | 'complete' | 'skip'
+  started_at   INTEGER NOT NULL,
+  ended_at     INTEGER,
+  played_sec   INTEGER,
+  duration_sec INTEGER NOT NULL DEFAULT 0,
+  ratio        REAL
+);
+CREATE INDEX IF NOT EXISTS idx_play_events_track ON play_events(track_id);
+CREATE INDEX IF NOT EXISTS idx_play_events_ts    ON play_events(started_at);
 """
 
 _TRACK_COLS = """t.id, t.chat_id, t.msg_id, t.title, t.artist, t.album_artist, t.artist_id,
@@ -1076,6 +1090,75 @@ class Library:
     async def count_missing_replaygain(self) -> int:
         row = await self._fetchone("SELECT COUNT(*) AS c FROM tracks WHERE rg_track_gain IS NULL")
         return int(row["c"]) if row else 0
+
+    # ── Телеметрия прослушиваний (старты / дослушивания / скипы) ──────────
+
+    async def record_play_start(self, track_id: str, username: str, client: str) -> None:
+        now = int(time.time())
+        open_ev = await self._fetchone(
+            """SELECT id, track_id, started_at, duration_sec FROM play_events
+               WHERE username = ? AND client = ? AND event_type = 'start'
+               ORDER BY id DESC LIMIT 1""",
+            (username, client),
+        )
+        if open_ev is not None:
+            elapsed = max(0, now - int(open_ev["started_at"]))
+            # Защита от дублей submission=false от одного клиента в первые 10 секунд
+            if open_ev["track_id"] == track_id and elapsed < 10:
+                return
+            dur = int(open_ev["duration_sec"] or 0)
+            max_active = max(dur + 120, 900)
+            if elapsed <= max_active:
+                ratio = round(min(2.0, elapsed / dur), 3) if dur > 0 else None
+                await self._db.execute(
+                    """UPDATE play_events
+                       SET event_type = 'skip', ended_at = ?, played_sec = ?, ratio = ?
+                       WHERE id = ?""",
+                    (now, elapsed, ratio, open_ev["id"]),
+                )
+            else:
+                # Слишком большая пауза — клиент просто закрылся, не помечаем как скип
+                await self._db.execute(
+                    "UPDATE play_events SET event_type = 'abandoned', ended_at = ?, played_sec = NULL WHERE id = ?",
+                    (now, open_ev["id"]),
+                )
+
+        tr = await self._fetchone("SELECT duration FROM tracks WHERE id = ?", (track_id,))
+        dur = int(tr["duration"] or 0) if tr else 0
+        await self._db.execute(
+            """INSERT INTO play_events(track_id, username, client, event_type, started_at, duration_sec)
+               VALUES(?, ?, ?, 'start', ?, ?)""",
+            (track_id, username, client, now, dur),
+        )
+        await self._db.commit()
+
+    async def record_play_complete(self, track_id: str, username: str, client: str) -> None:
+        now = int(time.time())
+        open_ev = await self._fetchone(
+            """SELECT id, started_at, duration_sec FROM play_events
+               WHERE username = ? AND client = ? AND track_id = ? AND event_type = 'start'
+               ORDER BY id DESC LIMIT 1""",
+            (username, client, track_id),
+        )
+        if open_ev is not None:
+            elapsed = max(0, now - int(open_ev["started_at"]))
+            dur = int(open_ev["duration_sec"] or 0)
+            ratio = round(min(2.0, elapsed / dur), 3) if dur > 0 else None
+            await self._db.execute(
+                """UPDATE play_events
+                   SET event_type = 'complete', ended_at = ?, played_sec = ?, ratio = ?
+                   WHERE id = ?""",
+                (now, elapsed, ratio, open_ev["id"]),
+            )
+        else:
+            tr = await self._fetchone("SELECT duration FROM tracks WHERE id = ?", (track_id,))
+            dur = int(tr["duration"] or 0) if tr else 0
+            await self._db.execute(
+                """INSERT INTO play_events(track_id, username, client, event_type, started_at, ended_at, played_sec, duration_sec, ratio)
+                   VALUES(?, ?, ?, 'complete', ?, ?, ?, ?, ?)""",
+                (track_id, username, client, now, now, dur, dur, 1.0 if dur > 0 else None),
+            )
+        await self._db.commit()
 
     # ── Кэш Telegram InputDocument и prefetch следующего трека ────────────
 

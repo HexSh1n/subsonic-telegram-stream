@@ -438,6 +438,7 @@ async def h_scrobble(qp, request):
         if cur and cur.get("track_id") == tid:
             runtime.now_playing.pop((username, player), None)
         await runtime.lib.add_play(tid)
+        await runtime.lib.record_play_complete(tid, username, player)
     else:
         runtime.now_playing[(username, player)] = {
             "track_id": tid,
@@ -445,6 +446,7 @@ async def h_scrobble(qp, request):
             "player_name": player,
             "updated_at": time.time(),
         }
+        await runtime.lib.record_play_start(tid, username, player)
         await runtime.lib.sync_play_queue_from_track(username, tid, player)
         await runtime.lib.touch(tid)
         asyncio.create_task(schedule_prefetch_next(tid, username))
