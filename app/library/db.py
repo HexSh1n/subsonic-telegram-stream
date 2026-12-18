@@ -1103,11 +1103,12 @@ class Library:
         )
         if open_ev is not None:
             elapsed = max(0, now - int(open_ev["started_at"]))
-            # Защита от дублей submission=false от одного клиента в первые 10 секунд
-            if open_ev["track_id"] == track_id and elapsed < 10:
-                return
             dur = int(open_ev["duration_sec"] or 0)
             max_active = max(dur + 120, 900)
+            # Игнорируем повторные heartbeat / resume / seek ping'и (submission=false)
+            # для того же самого активного трека на всём протяжении его воспроизведения
+            if open_ev["track_id"] == track_id and elapsed <= max_active:
+                return
             if elapsed <= max_active:
                 ratio = round(min(2.0, elapsed / dur), 3) if dur > 0 else None
                 await self._db.execute(
