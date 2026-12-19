@@ -7,8 +7,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
 
 from .config import PROJECT_ROOT, load_config
 from .runtime import runtime
@@ -240,6 +241,34 @@ async def _rg_backfill_worker():
             await asyncio.sleep(15)
 
 
+async def _daily_backup_worker():
+    """Автобэкап полной library.db (.db.gz) в Избранное Telegram раз в 24 часа."""
+    import time
+    from .backup import send_backup_to_telegram
+
+    stamp = PROJECT_ROOT / "data" / "last_tg_backup"
+    while True:
+        try:
+            await asyncio.sleep(120)
+            if runtime.cfg is None or runtime.tg is None or not runtime.tg.ready or runtime.scanning:
+                continue
+            last_ts = 0.0
+            if stamp.exists():
+                try:
+                    last_ts = float(stamp.read_text().strip())
+                except ValueError:
+                    last_ts = 0.0
+            if time.time() - last_ts >= 86400:
+                await send_backup_to_telegram(runtime.tg, runtime.cfg.db_path)
+                stamp.write_text(str(int(time.time())))
+            await asyncio.sleep(1800)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            log.exception("Ошибка автобэкапа в Telegram")
+            await asyncio.sleep(1800)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from .cache.lru import TrackCache
@@ -258,11 +287,12 @@ async def lifespan(app: FastAPI):
     runtime.cache_task = asyncio.create_task(_cache_janitor())
     runtime.enrich_task = asyncio.create_task(_enrichment_worker())
     rg_backfill_task = asyncio.create_task(_rg_backfill_worker())
+    backup_task = asyncio.create_task(_daily_backup_worker())
     log.info("tg-stream запущен: http://%s:%d (Subsonic API: /rest/)",
              cfg.server.host, cfg.server.port)
     yield
 
-    for task in (runtime.bg_task, runtime.scan_task, runtime.cache_task, runtime.enrich_task, rg_backfill_task):
+    for task in (runtime.bg_task, runtime.scan_task, runtime.cache_task, runtime.enrich_task, rg_backfill_task, backup_task):
         if task:
             task.cancel()
     if runtime.http:
@@ -285,6 +315,79 @@ app.add_middleware(
 async def root():
     return {"service": "tg-stream",
             "subsonic": "/rest/ping?f=json&u=<user>&t=<token>&s=<salt>"}
+
+
+def _check_backup_auth(request: Request):
+    from .subsonic.common import authenticate
+    if runtime.cfg is None:
+        return None
+    return authenticate(request.query_params, runtime.cfg.users)
+
+
+@app.get("/backup/db")
+async def backup_db(request: Request):
+    if not _check_backup_auth(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    import datetime
+    from .backup import export_db_bytes
+
+    data = await asyncio.to_thread(export_db_bytes, runtime.cfg.db_path)
+    fname = f"tg-stream-library-{datetime.datetime.now().strftime('%Y-%m-%d')}.db.gz"
+    return Response(
+        content=data,
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.get("/backup/stats")
+async def backup_stats(request: Request):
+    if not _check_backup_auth(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    import datetime
+    from .backup import export_stats_bytes
+
+    raw_mode = str(request.query_params.get("raw", "")).lower() in ("1", "true")
+    data = await asyncio.to_thread(export_stats_bytes, runtime.cfg.db_path, not raw_mode)
+    ext = "json" if raw_mode else "json.gz"
+    fname = f"tg-stream-stats-{datetime.datetime.now().strftime('%Y-%m-%d')}.{ext}"
+    return Response(
+        content=data,
+        media_type="application/json" if raw_mode else "application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.post("/backup/import-stats")
+async def backup_import_stats(request: Request):
+    if not _check_backup_auth(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    from .backup import import_stats_data, parse_stats_bytes
+
+    body = await request.body()
+    if not body:
+        return JSONResponse({"error": "empty body"}, status_code=400)
+    try:
+        payload = await asyncio.to_thread(parse_stats_bytes, body)
+        res = await asyncio.to_thread(import_stats_data, runtime.cfg.db_path, payload)
+        return JSONResponse({"status": "ok", **res})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+
+@app.post("/backup/send-tg")
+async def backup_send_tg(request: Request):
+    if not _check_backup_auth(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    import time
+    from .backup import send_backup_to_telegram
+
+    try:
+        res = await send_backup_to_telegram(runtime.tg, runtime.cfg.db_path)
+        (PROJECT_ROOT / "data" / "last_tg_backup").write_text(str(int(time.time())))
+        return JSONResponse({"status": "ok", **res})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
 
 
 def _register_router() -> None:
