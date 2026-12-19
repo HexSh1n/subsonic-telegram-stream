@@ -321,9 +321,24 @@ async def send_backup_to_telegram(tg, db_path: Path) -> Dict[str, Any]:
     )
     buf = io.BytesIO(gz_bytes)
     buf.name = fname
-    await tg.client.send_file("me", buf, caption=caption, force_document=True)
-    log.info("Бэкап %s (%.0f КБ) отправлен в Saved Messages", fname, len(gz_bytes) / 1024)
-    return {"filename": fname, "size_bytes": len(gz_bytes), "counts": counts}
+    sent = await tg.client.send_file("me", buf, caption=caption, force_document=True)
+
+    # Удаляем старые бэкапы с тегом #tgstream_backup из Избранного, чтобы не засорять чат
+    deleted = 0
+    try:
+        old_ids = []
+        async for m in tg.client.iter_messages("me", search="#tgstream_backup", limit=50):
+            if m.id != sent.id and "#tgstream_backup" in (m.raw_text or ""):
+                old_ids.append(m.id)
+        if old_ids:
+            await tg.client.delete_messages("me", old_ids)
+            deleted = len(old_ids)
+    except Exception as e:
+        log.warning("Не удалось удалить старые бэкапы из Saved Messages: %s", e)
+
+    log.info("Бэкап %s (%.0f КБ) отправлен в Saved Messages (удалено старых: %d)",
+             fname, len(gz_bytes) / 1024, deleted)
+    return {"filename": fname, "size_bytes": len(gz_bytes), "deleted_old": deleted, "counts": counts}
 
 
 def _cli() -> None:
