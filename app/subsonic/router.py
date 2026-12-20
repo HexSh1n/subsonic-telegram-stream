@@ -673,7 +673,7 @@ async def h_create_share(qp, request):
     track_ids = []
     for item_id in ids:
         if item_id.startswith("al-"):
-            alb_tracks = await runtime.lib.tracks_by_album(item_id)
+            alb_tracks = await runtime.lib.album_tracks(item_id)
             track_ids.extend(t["id"] for t in alb_tracks)
         elif item_id == "pl-smart-mix":
             rows = await runtime.lib.random_tracks(80)
