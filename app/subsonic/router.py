@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
+import string
 import time
 
 from fastapi import APIRouter, Request
@@ -625,6 +627,102 @@ async def h_get_playlist(qp, request):
     }
 
 
+async def _share_to_dict(sh: dict, request: Request) -> dict:
+    from ..share import public_base_url
+
+    entries = []
+    for tid in sh.get("track_ids_list") or []:
+        tr = await runtime.lib.track_by_id(tid)
+        if tr:
+            entries.append(song_dict(tr))
+    d = {
+        "id": sh["id"],
+        "url": f"{public_base_url(request)}/share/{sh['id']}",
+        "username": sh.get("username") or "admin",
+        "created": iso_ts(int(sh.get("created_at") or 0)),
+        "visitCount": int(sh.get("visit_count") or 0),
+        "entry": entries,
+    }
+    if sh.get("description"):
+        d["description"] = sh["description"]
+    if int(sh.get("expires_at") or 0) > 0:
+        d["expires"] = iso_ts(int(sh["expires_at"]))
+    if int(sh.get("last_visited") or 0) > 0:
+        d["lastVisited"] = iso_ts(int(sh["last_visited"]))
+    return d
+
+
+def _parse_expires_ms(raw) -> int:
+    """Subsonic передаёт expires в миллисекундах Unix epoch (или 0 для бессрочной ссылки)."""
+    if raw is None or str(raw).strip() == "":
+        return 0
+    try:
+        v = int(str(raw).strip())
+        if v <= 0:
+            return 0
+        return v // 1000 if v > 10**11 else v
+    except ValueError:
+        return 0
+
+
+async def h_create_share(qp, request):
+    ids = await _param_list(qp, request, "id")
+    if not ids:
+        return envelope_error(10, "Missing required parameter: id")
+
+    track_ids = []
+    for item_id in ids:
+        if item_id.startswith("al-"):
+            alb_tracks = await runtime.lib.tracks_by_album(item_id)
+            track_ids.extend(t["id"] for t in alb_tracks)
+        elif item_id == "pl-smart-mix":
+            rows = await runtime.lib.random_tracks(80)
+            track_ids.extend(t["id"] for t in rows)
+        elif item_id == "pl-discover":
+            rows = await runtime.lib.discover_tracks(50)
+            track_ids.extend(t["id"] for t in rows)
+        else:
+            tr = await runtime.lib.track_by_id(item_id)
+            if tr:
+                track_ids.append(tr["id"])
+
+    if not track_ids:
+        return envelope_error(70, "No valid tracks found for share")
+
+    alphabet = string.ascii_letters + string.digits
+    share_id = "".join(secrets.choice(alphabet) for _ in range(8))
+    username = qp.get("u") or "admin"
+    description = qp.get("description") or ""
+    expires_at = _parse_expires_ms(qp.get("expires"))
+    sh = await runtime.lib.create_share(share_id, username, track_ids, description, expires_at)
+    return {"shares": {"share": [await _share_to_dict(sh, request)]}}
+
+
+async def h_get_shares(qp, request):
+    rows = await runtime.lib.list_shares()
+    return {"shares": {"share": [await _share_to_dict(sh, request) for sh in rows]}}
+
+
+async def h_update_share(qp, request):
+    sid = qp.get("id", "")
+    if not sid:
+        return envelope_error(10, "Missing required parameter: id")
+    desc = qp.get("description") if "description" in qp else None
+    exp = _parse_expires_ms(qp.get("expires")) if "expires" in qp else None
+    ok = await runtime.lib.update_share(sid, description=desc, expires_at=exp)
+    if not ok:
+        return envelope_error(70, "Share not found")
+    return {}
+
+
+async def h_delete_share(qp, request):
+    sid = qp.get("id", "")
+    if not sid:
+        return envelope_error(10, "Missing required parameter: id")
+    await runtime.lib.delete_share(sid)
+    return {}
+
+
 async def h_playlist_nyi(qp, request):
     return envelope_error(0, "Playlist management is not implemented yet")
 
@@ -677,6 +775,10 @@ HANDLERS = {
     "createPlaylist": h_playlist_nyi,
     "updatePlaylist": h_playlist_nyi,
     "deletePlaylist": h_playlist_nyi,
+    "createShare": h_create_share,
+    "getShares": h_get_shares,
+    "updateShare": h_update_share,
+    "deleteShare": h_delete_share,
     "star": h_star,
     "unstar": h_unstar,
     "setRating": h_ok_noop,

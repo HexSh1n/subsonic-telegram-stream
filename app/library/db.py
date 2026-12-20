@@ -116,6 +116,16 @@ CREATE TABLE IF NOT EXISTS play_events(
 );
 CREATE INDEX IF NOT EXISTS idx_play_events_track ON play_events(track_id);
 CREATE INDEX IF NOT EXISTS idx_play_events_ts    ON play_events(started_at);
+CREATE TABLE IF NOT EXISTS shares(
+  id           TEXT PRIMARY KEY,
+  username     TEXT NOT NULL DEFAULT 'admin',
+  description  TEXT NOT NULL DEFAULT '',
+  track_ids    TEXT NOT NULL DEFAULT '[]',
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL DEFAULT 0,
+  visit_count  INTEGER NOT NULL DEFAULT 0,
+  last_visited INTEGER NOT NULL DEFAULT 0
+);
 """
 
 _TRACK_COLS = """t.id, t.chat_id, t.msg_id, t.title, t.artist, t.album_artist, t.artist_id,
@@ -1372,3 +1382,68 @@ class Library:
                 cur["msg_id"],
             ),
         )
+
+    # ── Публичный шейринг (shares) ────────────────────────────────────────
+
+    async def create_share(
+        self,
+        share_id: str,
+        username: str,
+        track_ids: Sequence[str],
+        description: str = "",
+        expires_at: int = 0,
+    ) -> Dict[str, Any]:
+        now = int(time.time())
+        clean_ids = list(dict.fromkeys(str(t) for t in track_ids if t))
+        await self._db.execute(
+            """INSERT INTO shares(id, username, description, track_ids, created_at, expires_at, visit_count, last_visited)
+               VALUES(?, ?, ?, ?, ?, ?, 0, 0)""",
+            (share_id, username, description or "", json.dumps(clean_ids), now, int(expires_at or 0)),
+        )
+        await self._db.commit()
+        return await self.get_share(share_id)  # type: ignore[return-value]
+
+    async def get_share(self, share_id: str, bump_visit: bool = False) -> Optional[Dict[str, Any]]:
+        row = await self._fetchone("SELECT * FROM shares WHERE id = ?", (share_id,))
+        if not row:
+            return None
+        if bump_visit:
+            now = int(time.time())
+            await self._db.execute(
+                "UPDATE shares SET visit_count = visit_count + 1, last_visited = ? WHERE id = ?",
+                (now, share_id),
+            )
+            await self._db.commit()
+            row["visit_count"] = int(row.get("visit_count") or 0) + 1
+            row["last_visited"] = now
+        row["track_ids_list"] = _parse_json_list(row.get("track_ids"))
+        return row
+
+    async def list_shares(self) -> List[Dict[str, Any]]:
+        rows = await self._fetchall("SELECT * FROM shares ORDER BY created_at DESC")
+        for r in rows:
+            r["track_ids_list"] = _parse_json_list(r.get("track_ids"))
+        return rows
+
+    async def update_share(
+        self, share_id: str, description: Optional[str] = None, expires_at: Optional[int] = None
+    ) -> bool:
+        parts: List[str] = []
+        params: List[Any] = []
+        if description is not None:
+            parts.append("description = ?")
+            params.append(description)
+        if expires_at is not None:
+            parts.append("expires_at = ?")
+            params.append(int(expires_at))
+        if not parts:
+            return False
+        params.append(share_id)
+        cur = await self._db.execute(f"UPDATE shares SET {', '.join(parts)} WHERE id = ?", params)
+        await self._db.commit()
+        return cur.rowcount > 0
+
+    async def delete_share(self, share_id: str) -> bool:
+        cur = await self._db.execute("DELETE FROM shares WHERE id = ?", (share_id,))
+        await self._db.commit()
+        return cur.rowcount > 0

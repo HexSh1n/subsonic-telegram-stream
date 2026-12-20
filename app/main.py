@@ -391,8 +391,10 @@ async def backup_send_tg(request: Request):
 
 
 def _register_router() -> None:
+    from .share import share_router
     from .subsonic.router import router
     app.include_router(router)
+    app.include_router(share_router)
 
 
 _register_router()
