@@ -288,8 +288,35 @@ async def h_get_album_list(qp, request):
 
 async def h_get_random_songs(qp, request):
     size = _int(qp, "size", 10, 1, 500)
-    rows = await runtime.lib.random_tracks(size)
+    genre = qp.get("genre") or None
+    fy = int(qp["fromYear"]) if str(qp.get("fromYear", "")).isdigit() else None
+    ty = int(qp["toYear"]) if str(qp.get("toYear", "")).isdigit() else None
+    rows = await runtime.lib.random_tracks(size, genre=genre, from_year=fy, to_year=ty)
     return {"randomSongs": {"song": [song_dict(t) for t in rows]}}
+
+
+async def _similar_songs_payload(qp, wrapper: str):
+    tid = qp.get("id", "")
+    count = _int(qp, "count", 50, 1, 500)
+    genre = None
+    if tid:
+        tr = await runtime.lib.track_by_id(tid)
+        if tr and tr.get("genre"):
+            genre = tr["genre"]
+    rows = await runtime.lib.random_tracks(count, genre=genre)
+    if len(rows) < count and genre:
+        seen = {r["id"] for r in rows}
+        extra = await runtime.lib.random_tracks(count - len(rows))
+        rows.extend(r for r in extra if r["id"] not in seen)
+    return {wrapper: {"song": [song_dict(t) for t in rows[:count]]}}
+
+
+async def h_get_similar_songs(qp, request):
+    return await _similar_songs_payload(qp, "similarSongs")
+
+
+async def h_get_similar_songs2(qp, request):
+    return await _similar_songs_payload(qp, "similarSongs2")
 
 
 async def h_get_genres(qp, request):
@@ -534,8 +561,68 @@ async def h_save_play_queue_by_index(qp, request):
     return await _save_play_queue_handler(qp, request, by_index=True)
 
 
+_VIRTUAL_PLAYLISTS = [
+    {
+        "id": "pl-smart-mix",
+        "name": "⚡ Моя волна",
+        "comment": "Умный микс: любимые треки + ~18% открытий, без скипов и с учётом времени суток",
+        "count": 80,
+    },
+    {
+        "id": "pl-discover",
+        "name": "✨ Новые открытия",
+        "comment": "Нетронутые треки из библиотеки (0 прослушиваний, 0 скипов)",
+        "count": 50,
+    },
+]
+
+
 async def h_get_playlists(qp, request):
-    return {"playlists": {"playlist": []}}
+    now_iso = iso_ts(int(time.time()))
+    owner = qp.get("u") or "admin"
+    items = [
+        {
+            "id": p["id"],
+            "name": p["name"],
+            "comment": p["comment"],
+            "owner": owner,
+            "public": True,
+            "songCount": p["count"],
+            "duration": p["count"] * 235,
+            "created": "2026-10-24T00:00:00Z",
+            "changed": now_iso,
+        }
+        for p in _VIRTUAL_PLAYLISTS
+    ]
+    return {"playlists": {"playlist": items}}
+
+
+async def h_get_playlist(qp, request):
+    pid = qp.get("id", "")
+    meta = next((p for p in _VIRTUAL_PLAYLISTS if p["id"] == pid), None)
+    if meta is None:
+        return envelope_error(70, "Playlist not found")
+    if pid == "pl-discover":
+        rows = await runtime.lib.discover_tracks(meta["count"])
+    else:
+        rows = await runtime.lib.random_tracks(meta["count"])
+    entries = [song_dict(t) for t in rows]
+    total_dur = sum(int(t.get("duration") or 0) for t in rows)
+    now_iso = iso_ts(int(time.time()))
+    return {
+        "playlist": {
+            "id": meta["id"],
+            "name": meta["name"],
+            "comment": meta["comment"],
+            "owner": qp.get("u") or "admin",
+            "public": True,
+            "songCount": len(entries),
+            "duration": total_dur,
+            "created": "2026-10-24T00:00:00Z",
+            "changed": now_iso,
+            "entry": entries,
+        }
+    }
 
 
 async def h_playlist_nyi(qp, request):
@@ -572,6 +659,8 @@ HANDLERS = {
     "getAlbumList": h_get_album_list,
     "getAlbumList2": h_get_album_list2,
     "getRandomSongs": h_get_random_songs,
+    "getSimilarSongs": h_get_similar_songs,
+    "getSimilarSongs2": h_get_similar_songs2,
     "getGenres": h_get_genres,
     "getSongsByGenre": h_get_songs_by_genre,
     "search": h_search,
@@ -584,7 +673,7 @@ HANDLERS = {
     "getCoverArt": h_get_cover_art,
     "getAvatar": h_get_avatar,
     "getPlaylists": h_get_playlists,
-    "getPlaylist": h_playlist_nyi,
+    "getPlaylist": h_get_playlist,
     "createPlaylist": h_playlist_nyi,
     "updatePlaylist": h_playlist_nyi,
     "deletePlaylist": h_playlist_nyi,

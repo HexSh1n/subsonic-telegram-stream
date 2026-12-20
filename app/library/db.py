@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+import random
 import time
 from collections import Counter
 from pathlib import Path
@@ -927,8 +929,166 @@ class Library:
             (genre.strip(), count, offset),
         )
 
-    async def random_tracks(self, n: int) -> List[Dict[str, Any]]:
-        return await self._fetchall(_track_select() + " ORDER BY RANDOM() LIMIT ?", (n,))
+    async def random_tracks(
+        self,
+        n: int,
+        genre: Optional[str] = None,
+        from_year: Optional[int] = None,
+        to_year: Optional[int] = None,
+        discovery_ratio: float = 0.18,
+    ) -> List[Dict[str, Any]]:
+        """Умный взвешенный шаффл: ядро + ~18% открытий + анти-скип + время суток + анти-повтор артиста."""
+        where_parts: List[str] = []
+        params: List[Any] = []
+        if genre:
+            where_parts.append("LOWER(t.genre) = LOWER(?)")
+            params.append(genre.strip())
+        if from_year is not None:
+            where_parts.append("t.year >= ?")
+            params.append(int(from_year))
+        if to_year is not None:
+            where_parts.append("t.year <= ? AND t.year > 0")
+            params.append(int(to_year))
+        where_sql = " AND ".join(where_parts)
+        rows = await self._fetchall(_track_select(where_sql), params)
+        if not rows:
+            return []
+
+        now = int(time.time())
+        # Скипы из play_events
+        skip_map: Dict[str, tuple] = {}
+        try:
+            for r in await self._fetchall(
+                """SELECT track_id, COUNT(*) AS cnt, MAX(started_at) AS last_ts
+                   FROM play_events WHERE event_type = 'skip'
+                   GROUP BY track_id"""
+            ):
+                skip_map[r["track_id"]] = (int(r["cnt"]), int(r["last_ts"] or 0))
+        except Exception:
+            pass
+
+        # Предпочтения по текущему 6-часовому окну суток (UTC+5 = +18000)
+        cur_hour = ((now + 18000) // 3600) % 24
+        win_start = (cur_hour // 6) * 6
+        win_end = win_start + 5
+        tod_map: Dict[str, int] = {}
+        try:
+            for r in await self._fetchall(
+                """SELECT track_id, COUNT(*) AS cnt FROM plays
+                   WHERE CAST(strftime('%H', played_at + 18000, 'unixepoch') AS INT) BETWEEN ? AND ?
+                   GROUP BY track_id""",
+                (win_start, win_end),
+            ):
+                tod_map[r["track_id"]] = int(r["cnt"])
+        except Exception:
+            pass
+
+        played_pool: List[tuple] = []
+        disc_pool: List[tuple] = []
+        for tr in rows:
+            tid = tr["id"]
+            pc = int(tr.get("play_count") or 0)
+            lp = int(tr.get("last_played") or 0)
+            starred = int(tr.get("starred_at") or 0) > 0
+            skips, last_skip = skip_map.get(tid, (0, 0))
+            tod = tod_map.get(tid, 0)
+
+            if pc >= 2:
+                w = 1.4 + math.log1p(pc)
+            elif pc == 1:
+                w = 1.0
+            else:
+                w = 1.0
+
+            if starred:
+                w *= 1.8
+            if tod > 0:
+                w *= 1.0 + min(0.45, 0.15 * math.log1p(tod))
+
+            # Кулдаун недавно прослушанных (чтобы не крутило одни и те же 10 треков)
+            if lp > 0:
+                age = now - lp
+                if age < 21600:        # < 6 ч
+                    w *= 0.08
+                elif age < 86400:      # 6–24 ч
+                    w *= 0.35
+                elif age < 259200:     # 1–3 дн
+                    w *= 0.75
+
+            # Анти-скип штраф
+            if skips > 0:
+                if pc == 0:
+                    w *= 0.04 if skips >= 2 else 0.25
+                elif skips >= 2:
+                    w *= max(0.25, 1.0 - 0.15 * skips)
+                if last_skip > 0 and (now - last_skip) < 21600:
+                    w *= 0.10
+
+            w = max(0.01, w)
+            key = random.random() ** (1.0 / w)
+            if pc > 0:
+                played_pool.append((key, tr))
+            else:
+                disc_pool.append((key, tr))
+
+        played_pool.sort(key=lambda x: x[0], reverse=True)
+        disc_pool.sort(key=lambda x: x[0], reverse=True)
+
+        n = min(n, len(rows))
+        if not played_pool:
+            picked = [tr for _, tr in disc_pool[:n]]
+        elif not disc_pool:
+            picked = [tr for _, tr in played_pool[:n]]
+        else:
+            n_disc = min(len(disc_pool), max(1 if n >= 5 else 0, round(n * discovery_ratio)))
+            n_played = min(len(played_pool), n - n_disc)
+            if n_played + n_disc < n:
+                n_disc = min(len(disc_pool), n - n_played)
+            picked = [tr for _, tr in played_pool[:n_played]] + [tr for _, tr in disc_pool[:n_disc]]
+            random.shuffle(picked)
+
+        return self._spread_artists(picked)
+
+    async def discover_tracks(self, n: int = 50) -> List[Dict[str, Any]]:
+        """Нетронутые треки (0 прослушиваний, без скипов), сбалансированные по артистам."""
+        rows = await self._fetchall(
+            _track_select(
+                """t.id NOT IN (SELECT DISTINCT track_id FROM plays)
+                   AND t.id NOT IN (SELECT DISTINCT track_id FROM play_events WHERE event_type = 'skip')"""
+            )
+        )
+        if not rows:
+            rows = await self._fetchall(_track_select("t.id NOT IN (SELECT DISTINCT track_id FROM plays)"))
+        if not rows:
+            return []
+
+        artist_counts: Dict[str, int] = Counter(r.get("artist_id") or "" for r in rows)
+        scored = []
+        for tr in rows:
+            cnt = artist_counts.get(tr.get("artist_id") or "", 1)
+            # Небольшая балансировка, чтобы один артист со 100 треками не занял весь плейлист
+            w = 1.0 / math.sqrt(max(1, cnt))
+            scored.append((random.random() ** (1.0 / w), tr))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return self._spread_artists([tr for _, tr in scored[: min(n, len(scored))]])
+
+    @staticmethod
+    def _spread_artists(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Разносит подряд идущие треки одного исполнителя."""
+        if len(tracks) <= 2:
+            return tracks
+        out: List[Dict[str, Any]] = []
+        pool = list(tracks)
+        while pool:
+            last_ar = out[-1].get("artist_id") if out else None
+            pick_idx = 0
+            if last_ar:
+                for i, tr in enumerate(pool):
+                    if tr.get("artist_id") != last_ar:
+                        pick_idx = i
+                        break
+            out.append(pool.pop(pick_idx))
+        return out
 
     async def cover_track_for_album(self, album_id: str) -> Optional[Dict[str, Any]]:
         # Предпочитаем трек с HD cover_url, затем с Telegram-миниатюрой
