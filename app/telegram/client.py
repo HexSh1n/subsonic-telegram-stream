@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
@@ -43,6 +44,7 @@ class TgGateway:
         self._dl_pools: Dict[int, asyncio.Queue] = {}
         self._dl_pool_locks: Dict[int, asyncio.Lock] = {}
         self._dl_senders_all: List[MTProtoSender] = []
+        self._keepalive_task: Optional[asyncio.Task] = None
 
     async def start(self) -> None:
         try:
@@ -51,12 +53,21 @@ class TgGateway:
             if self.ready:
                 me = await self.client.get_me()
                 log.info("Telegram: авторизован как %s", getattr(me, "username", None) or getattr(me, "first_name", "?"))
+                if self._keepalive_task is None or self._keepalive_task.done():
+                    self._keepalive_task = asyncio.create_task(self._dl_keepalive_loop())
             else:
                 log.warning("Telegram: сессия не авторизована — запусти `python -m app.login`")
         except Exception:
             log.exception("Telegram: не удалось подключиться")
 
     async def stop(self) -> None:
+        if self._keepalive_task is not None:
+            self._keepalive_task.cancel()
+            try:
+                await self._keepalive_task
+            except asyncio.CancelledError:
+                pass
+            self._keepalive_task = None
         for sender in list(self._dl_senders_all):
             try:
                 await sender.disconnect()
@@ -127,6 +138,37 @@ class TgGateway:
         except Exception as e:
             log.warning("Пересоздание download-сендера для DC%d не удалось: %s", dc_id, e)
             return None
+
+    async def _dl_keepalive_loop(self) -> None:
+        """Периодический Ping по простаивающим download-сендерам, чтобы Telegram не рвал TCP."""
+        while True:
+            try:
+                await asyncio.sleep(45)
+                for dc_id, pool in list(self._dl_pools.items()):
+                    idle: List[MTProtoSender] = []
+                    while True:
+                        try:
+                            idle.append(pool.get_nowait())
+                        except asyncio.QueueEmpty:
+                            break
+                    for sender in idle:
+                        try:
+                            await asyncio.wait_for(
+                                sender.send(functions.PingRequest(ping_id=random.getrandbits(63))),
+                                timeout=8.0,
+                            )
+                            pool.put_nowait(sender)
+                        except asyncio.CancelledError:
+                            pool.put_nowait(sender)
+                            raise
+                        except Exception:
+                            new_s = await self.replace_dl_sender(sender, dc_id)
+                            if new_s is not None:
+                                pool.put_nowait(new_s)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                log.debug("Ошибка в _dl_keepalive_loop", exc_info=True)
 
     async def get_message(self, chat_id: int, msg_id: int, force: bool = False):
         """Сообщение по (chat_id, msg_id) с кэшем в памяти и фолбэком через access_hash."""
