@@ -660,14 +660,28 @@ seekTrack.addEventListener('pointerup', e => {
   if (isFinite(target)) audio.currentTime = target;
 });
 
-volRange.addEventListener('input', () => {
-  audio.volume = parseFloat(volRange.value);
-  audio.muted = audio.volume === 0;
-});
+let lastVol = 1;
+function applyVolume(v) {
+  const val = Math.max(0, Math.min(1, parseFloat(v) || 0));
+  audio.volume = val;
+  audio.muted = val === 0;
+  if (val > 0) lastVol = val;
+  volRange.value = val;
+  volRange.style.background = `linear-gradient(to right, #fff ${val * 100}%, rgba(255,255,255,0.16) ${val * 100}%)`;
+}
+volRange.addEventListener('input', () => applyVolume(volRange.value));
+volRange.addEventListener('change', () => applyVolume(volRange.value));
 muteBtn.addEventListener('click', () => {
-  audio.muted = !audio.muted;
-  volRange.value = audio.muted ? 0 : (audio.volume || 1);
+  if (audio.muted || audio.volume === 0) {
+    applyVolume(lastVol > 0 ? lastVol : 1);
+  } else {
+    lastVol = audio.volume || 1;
+    audio.muted = true;
+    volRange.value = 0;
+    volRange.style.background = 'rgba(255,255,255,0.16)';
+  }
 });
+applyVolume(1);
 
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT') return;
