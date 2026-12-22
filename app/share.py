@@ -661,22 +661,57 @@ seekTrack.addEventListener('pointerup', e => {
 });
 
 let lastVol = 1;
+let audioCtx = null;
+let gainNode = null;
+
+function ensureAudioGraph() {
+  if (audioCtx) {
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    return;
+  }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  try {
+    audioCtx = new AC();
+    const src = audioCtx.createMediaElementSource(audio);
+    gainNode = audioCtx.createGain();
+    src.connect(gainNode);
+    gainNode.connect(audioCtx.destination);
+    gainNode.gain.value = audio.muted ? 0 : lastVol;
+    audio.volume = 1;
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  } catch (e) {
+    audioCtx = null;
+    gainNode = null;
+  }
+}
+
 function applyVolume(v) {
   const val = Math.max(0, Math.min(1, parseFloat(v) || 0));
-  audio.volume = val;
-  audio.muted = val === 0;
   if (val > 0) lastVol = val;
+  audio.muted = val === 0;
+  if (gainNode) {
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    gainNode.gain.value = val;
+    audio.volume = 1;
+  } else {
+    try { audio.volume = val; } catch (e) {}
+  }
   volRange.value = val;
   volRange.style.background = `linear-gradient(to right, #fff ${val * 100}%, rgba(255,255,255,0.16) ${val * 100}%)`;
 }
-volRange.addEventListener('input', () => applyVolume(volRange.value));
-volRange.addEventListener('change', () => applyVolume(volRange.value));
+
+audio.addEventListener('play', () => ensureAudioGraph());
+volRange.addEventListener('input', () => { ensureAudioGraph(); applyVolume(volRange.value); });
+volRange.addEventListener('change', () => { ensureAudioGraph(); applyVolume(volRange.value); });
 muteBtn.addEventListener('click', () => {
-  if (audio.muted || audio.volume === 0) {
+  ensureAudioGraph();
+  if (audio.muted || parseFloat(volRange.value) === 0) {
     applyVolume(lastVol > 0 ? lastVol : 1);
   } else {
-    lastVol = audio.volume || 1;
+    lastVol = parseFloat(volRange.value) || 1;
     audio.muted = true;
+    if (gainNode) gainNode.gain.value = 0;
     volRange.value = 0;
     volRange.style.background = 'rgba(255,255,255,0.16)';
   }
