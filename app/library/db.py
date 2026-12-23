@@ -1281,11 +1281,12 @@ class Library:
                 return
             if elapsed <= max_active:
                 ratio = round(min(2.0, elapsed / dur), 3) if dur > 0 else None
+                ev_type = "complete" if (ratio is not None and ratio >= 0.80) else "skip"
                 await self._db.execute(
                     """UPDATE play_events
-                       SET event_type = 'skip', ended_at = ?, played_sec = ?, ratio = ?
+                       SET event_type = ?, ended_at = ?, played_sec = ?, ratio = ?
                        WHERE id = ?""",
-                    (now, elapsed, ratio, open_ev["id"]),
+                    (ev_type, now, elapsed, ratio, open_ev["id"]),
                 )
             else:
                 # Слишком большая пауза — клиент просто закрылся, не помечаем как скип
